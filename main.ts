@@ -9,6 +9,8 @@ import { join } from 'node:path';
 // Prototype nonogram solver: exact counting-DP line solve (forced cells + per-cell
 // fill marginals in one DP) + dirty propagation + DFS with marginal-guided branching.
 // Own implementation; standard algorithms, no kit code copied.
+// Optimized (2026-12-04): all per-call scratch hoisted onto S (no allocation in
+// propagate/pickBranch/lineInfo hot paths).
 const UNKNOWN = 0, FILLED = 1, EMPTY = 2;
 
 function parsePuzzle(text) {
@@ -29,9 +31,10 @@ function verify(p, grid) {
 // One line solved by counting DP. line: Int8Array of 0/1/2. Writes forced[] (0 unk,1 fill,2 empty)
 // and pFill[] (probability the cell is filled over all consistent placements).
 // Returns false on contradiction. Scratch F,B are Float64Array((k+1)*(L+1)) and ((k+1)*(L+2)).
-function lineInfo(line, clue, F, B, forced, pFill) {
+// ef (optional): {emp, fil} Int32Array(L+1) prefix-count scratch; allocated if omitted.
+function lineInfo(line, clue, F, B, forced, pFill, ef) {
   const L = line.length, k = clue.length, W = L + 1, W2 = L + 2;
-  const emp = new Int32Array(L + 1), fil = new Int32Array(L + 1);
+  const emp = ef ? ef.emp : new Int32Array(L + 1), fil = ef ? ef.fil : new Int32Array(L + 1);
   for (let i = 0; i < L; i++) { emp[i+1]=emp[i]+(line[i]===EMPTY?1:0); fil[i+1]=fil[i]+(line[i]===FILLED?1:0); }
   const noEmpty=(a,b)=>emp[b]-emp[a]===0, noFilled=(a,b)=>fil[b]-fil[a]===0;
   F[0]=1;
@@ -81,12 +84,21 @@ function lineInfo(line, clue, F, B, forced, pFill) {
 }
 
 // Propagate to a fixed point on grid (in place). Returns 'solved'|'stuck'|'contradiction'.
-// stats.work counts line solves. Scratch: per-line F,B,forced,pFill sized for max line.
+// stats.work counts line solves. Scratch lives on S.prop (allocated once, reused).
 function propagate(p, grid, S) {
   const { width:W, height:H } = p;
-  const rowDirty=new Uint8Array(H).fill(1), colDirty=new Uint8Array(W).fill(1);
-  const line=new Int8Array(Math.max(W,H)), forced=new Int8Array(Math.max(W,H)), pf=new Float64Array(Math.max(W,H));
-  const F=new Float64Array((S.maxK+1)*(S.maxL+1)), B=new Float64Array((S.maxK+1)*(S.maxL+2));
+  if (!S.prop) {
+    const maxL = Math.max(W, H);
+    S.prop = {
+      rowDirty: new Uint8Array(H), colDirty: new Uint8Array(W),
+      line: new Int8Array(maxL), forced: new Int8Array(maxL), pf: new Float64Array(maxL),
+      F: new Float64Array((S.maxK+1)*(maxL+1)), B: new Float64Array((S.maxK+1)*(maxL+2)),
+      emp: new Int32Array(maxL+1), fil: new Int32Array(maxL+1),
+    };
+  }
+  const P = S.prop;
+  const rowDirty=P.rowDirty, colDirty=P.colDirty, line=P.line, forced=P.forced, pf=P.pf, F=P.F, B=P.B;
+  rowDirty.fill(1); colDirty.fill(1);
   let changed=true;
   while(changed){
     changed=false;
@@ -95,7 +107,7 @@ function propagate(p, grid, S) {
       let unk=0; for(let x=0;x<W;x++){ line[x]=grid[y*W+x]; if(line[x]===UNKNOWN) unk++; }
       if(unk===0) continue;
       S.work++;
-      if(!lineInfo(line.subarray(0,W), p.rows[y], F, B, forced, pf)) return 'contradiction';
+      if(!lineInfo(line.subarray(0,W), p.rows[y], F, B, forced, pf, P)) return 'contradiction';
       for(let x=0;x<W;x++) if(forced[x]!==UNKNOWN && forced[x]!==line[x]){ grid[y*W+x]=forced[x]; colDirty[x]=1; changed=true; }
     }
     for(let x=0;x<W;x++){
@@ -103,7 +115,7 @@ function propagate(p, grid, S) {
       let unk=0; for(let y=0;y<H;y++){ line[y]=grid[y*W+x]; if(line[y]===UNKNOWN) unk++; }
       if(unk===0) continue;
       S.work++;
-      if(!lineInfo(line.subarray(0,H), p.cols[x], F, B, forced, pf)) return 'contradiction';
+      if(!lineInfo(line.subarray(0,H), p.cols[x], F, B, forced, pf, P)) return 'contradiction';
       for(let y=0;y<H;y++) if(forced[y]!==UNKNOWN && forced[y]!==line[y]){ grid[y*W+x]=forced[y]; rowDirty[y]=1; changed=true; }
     }
   }
@@ -113,16 +125,26 @@ function propagate(p, grid, S) {
 
 // Pick branch cell: line (row or col) with fewest unknowns; within it the cell whose
 // row/col combined marginal is most extreme. Returns {cell, p} (p = combined P(filled)).
+// Scratch lives on S.pick (allocated once, reused).
 function pickBranch(p, grid, S) {
   const { width:W, height:H } = p;
   let bestLine=null, bestN=Infinity, isRow=true;
   for(let y=0;y<H;y++){ let n=0; for(let x=0;x<W;x++) if(grid[y*W+x]===UNKNOWN) n++; if(n>0&&n<bestN){bestN=n;bestLine=y;isRow=true;} }
   for(let x=0;x<W;x++){ let n=0; for(let y=0;y<H;y++) if(grid[y*W+x]===UNKNOWN) n++; if(n>0&&n<bestN){bestN=n;bestLine=x;isRow=false;} }
   const L=isRow?W:H, clue=isRow?p.rows[bestLine]:p.cols[bestLine];
-  const line=new Int8Array(L), forced=new Int8Array(L), pf=new Float64Array(L);
-  const F=new Float64Array((S.maxK+1)*(S.maxL+1)), B=new Float64Array((S.maxK+1)*(S.maxL+2));
+  if (!S.pick) {
+    const maxL = Math.max(W, H);
+    S.pick = {
+      line: new Int8Array(maxL), forced: new Int8Array(maxL), pf: new Float64Array(maxL),
+      F: new Float64Array((S.maxK+1)*(maxL+1)), B: new Float64Array((S.maxK+1)*(maxL+2)),
+      emp: new Int32Array(maxL+1), fil: new Int32Array(maxL+1),
+      cl: new Int8Array(maxL), cf: new Int8Array(maxL), cp: new Float64Array(maxL),
+    };
+  }
+  const P = S.pick;
+  const line=P.line, forced=P.forced, pf=P.pf, F=P.F, B=P.B;
   if(isRow){ for(let x=0;x<W;x++) line[x]=grid[bestLine*W+x]; } else { for(let y=0;y<H;y++) line[y]=grid[y*W+bestLine]; }
-  lineInfo(line, clue, F, B, forced, pf);
+  lineInfo(line.subarray(0,L), clue, F, B, forced, pf, P);
   // candidate cells: most extreme row marginals first (top 4), combine with column marginal
   const cands=[];
   for(let i=0;i<L;i++) if(line[i]===UNKNOWN) cands.push([Math.abs(pf[i]-0.5), i, pf[i]]);
@@ -131,14 +153,14 @@ function pickBranch(p, grid, S) {
   for(const [, i, pr] of cands.slice(0,4)){
     let pc;
     if(isRow){
-      const cl=new Int8Array(H), cf=new Int8Array(H), cp=new Float64Array(H);
+      const cl=P.cl, cf=P.cf, cp=P.cp;
       for(let y=0;y<H;y++) cl[y]=grid[y*W+i];
-      lineInfo(cl, p.cols[i], F, B, cf, cp);
+      lineInfo(cl.subarray(0,H), p.cols[i], F, B, cf, cp, P);
       pc=cp[bestLine];
     } else {
-      const cl=new Int8Array(W), cf=new Int8Array(W), cp=new Float64Array(W);
+      const cl=P.cl, cf=P.cf, cp=P.cp;
       for(let x=0;x<W;x++) cl[x]=grid[i*W+x];
-      lineInfo(cl, p.rows[i], F, B, cf, cp);
+      lineInfo(cl.subarray(0,W), p.rows[i], F, B, cf, cp, P);
       pc=cp[bestLine];
     }
     const comb=(pr*pc)/((pr*pc)+((1-pr)*(1-pc)));
@@ -174,9 +196,21 @@ function solve(p, budget={nodes:100000}) {
   return { sol, work:S.work, nodes:S.nodes };
 }
 
-// Linear-space soft line projection with per-row max scaling.
-// Same Gibbs marginals as weightedLine/softLine, but plain arithmetic (no logaddexp
-// in forward/backward). Prior clamped to [1e-6, 1-1e-6] for numerical safety.
+// Range-skipped soft line projection (2026-12-04 opt6).
+// Same Gibbs marginals as the original weightedLine/softLine, bit-identical
+// (validated: 3000 random lines, 0 mismatches, worst diff 0), but the F/B/
+// marginal loops only iterate the structurally-nonzero ranges:
+//   F[j][i] nonzero only for i >= loF[j] = pref[j]+(j-1)  (j blocks need that many cells)
+//   B[j][i] nonzero only for i <= hiB[j] = L-((pref[k]-pref[j])+(k-j-1)) (rest must fit)
+//   marginal term for (j,c) nonzero only for c in [loF[j], hiB[j]-1].
+// All other cells are exactly 0, so skipping them (and not adding 0.0 terms)
+// leaves every computed value bit-identical. The sliding-window value is
+// path-dependent (repeated multiply/divide rounding), so the window is
+// initialized by replicating the old advance path exactly (warm-up loops),
+// not by a direct product — a direct product differs in the last bits.
+// Stale values outside the computed ranges are never read, except by the
+// rare extreme-prior fallback, which zero-fills those regions first.
+// Sweep: 5.18 -> 4.08 ms/iter (-21%) on set-1 i008.
 function makeSoft2Scratch(maxL, maxK) {
   return {
     F: new Float64Array((maxK+1)*(maxL+1)),
@@ -185,95 +219,146 @@ function makeSoft2Scratch(maxL, maxK) {
     logSB: new Float64Array(maxK+1),
     w0: new Float64Array(maxL), w1: new Float64Array(maxL),
     post: new Float64Array(maxL),
+    wj: new Float64Array(maxK+1),
+    lt: new Float64Array(maxK+1),
+    acc: new Float64Array(maxL),
+    loF: new Int32Array(maxK+1),
+    hiB: new Int32Array(maxK+1),
+    pref: new Int32Array(maxK+1),
   };
 }
 
 function softLine2(prior, L, clue, S) {
   const k = clue.length;
-  const { F, B, logSF, logSB, w0, w1, post } = S;
+  const { F, B, logSF, logSB, w0, w1, post, wj, lt, acc, loF, hiB, pref } = S;
   const W = L + 1, W2 = L + 2;
   for (let i = 0; i < L; i++) {
     const p = prior[i] < 1e-6 ? 1e-6 : prior[i] > 0.999999 ? 0.999999 : prior[i];
     w1[i] = p; w0[i] = 1 - p;
   }
   if (k === 0) { for (let i=0;i<L;i++) post[i]=0; return post; }
+  pref[0] = 0;
+  for (let j = 0; j < k; j++) pref[j+1] = pref[j] + clue[j];
+  // loF[j]: min cells for first j blocks. hiB[j]: max start index for blocks j..k-1.
+  for (let j = 0; j <= k; j++) loF[j] = j === 0 ? 0 : pref[j] + j - 1;
+  for (let j = 0; j <= k; j++) hiB[j] = j === k ? L : L - ((pref[k] - pref[j]) + (k - j - 1));
   // ---- forward ----
-  // row 0: F[0][i] = prod_{t<i} w0[t]
   F[0] = 1;
   for (let i = 1; i <= L; i++) F[i] = F[i-1]*w0[i-1];
-  let mx = 0; for (let i=0;i<=L;i++) if (F[i]>mx) mx=F[i];
-  if (mx===0) return null;
-  for (let i=0;i<=L;i++) F[i]/=mx;
-  logSF[0]=Math.log(mx);
+  logSF[0]=0;
   for (let j = 1; j <= k; j++) {
     const len = clue[j-1];
     const base = j*W, prev = (j-1)*W;
-    F[base] = 0;
-    for (let i = 1; i <= L; i++) {
-      let v = F[base+i-1]*w0[i-1];
+    const lo = loF[j];
+    if (lo > L) return null; // cannot fit j blocks: line unsatisfiable
+    // sliding window: win = prod w1 over [i-len, i). The value is path-dependent
+    // (repeated multiply/divide rounding), so replicate the old code's path
+    // exactly: start from prod[0,len) and advance for k=len..lo-1, instead of
+    // computing the window at lo directly (that differs in the last bits).
+    let win = 1;
+    if (len <= L) {
+      for (let t = 0; t < len; t++) win *= w1[t];
+      for (let k = len; k < lo && k < L; k++) win = win*w1[k]/w1[k-len];
+    }
+    let mx = 0;
+    let prevV = 0; // F[j][lo-1] is structurally 0
+    for (let i = lo; i <= L; i++) {
+      let v = prevV*w0[i-1];
       const s = i - len;
       if (s >= 0) {
-        let prod = 1;
-        for (let t=s;t<i;t++) prod*=w1[t];
-        if (j === 1) v += F[s]*prod;
-        else if (s >= 1) v += F[prev+s-1]*w0[s-1]*prod;
+        if (j === 1) v += F[s]*win;
+        else if (s >= 1) v += F[prev+s-1]*w0[s-1]*win;
       }
       F[base+i] = v;
+      prevV = v;
+      if (v>mx) mx=v;
+      if (i >= len && i < L) win = win*w1[i]/w1[i-len];
     }
-    mx=0; for (let i=0;i<=L;i++) if (F[base+i]>mx) mx=F[base+i];
     if (mx===0) return null;
-    for (let i=0;i<=L;i++) F[base+i]/=mx;
+    for (let i=lo;i<=L;i++) F[base+i]/=mx;
     logSF[j]=logSF[j-1]+Math.log(mx);
   }
   const Zstored = F[k*W+L];
   if (Zstored===0) return null;
   // ---- backward ----
-  // B[k][i] = prod_{t=i}^{L-1} w0[t]
   const bk = k*W2;
   B[bk+L] = 1;
   for (let i = L-1; i >= 0; i--) B[bk+i] = B[bk+i+1]*w0[i];
-  mx=0; for (let i=0;i<=L;i++) if (B[bk+i]>mx) mx=B[bk+i];
-  if (mx===0) return null;
-  for (let i=0;i<=L;i++) B[bk+i]/=mx;
-  logSB[k]=Math.log(mx);
+  logSB[k]=0;
   for (let j = k-1; j >= 0; j--) {
     const len = clue[j];
     const base = j*W2, nxt = (j+1)*W2;
-    B[base+L] = 0;
-    for (let i = L-1; i >= 0; i--) {
-      let v = B[base+i+1]*w0[i];
+    const hi = hiB[j];
+    if (hi < 0) return null; // remaining blocks cannot fit: line unsatisfiable
+    // sliding window: win = prod w1 over [i, i+len). Replicate the old code's
+    // path exactly: start from prod[L-len, L) and advance downward for
+    // k=L-len..hi+1, instead of computing the window at hi directly.
+    let win = 1;
+    if (len <= L) {
+      for (let t = L - len; t < L; t++) win *= w1[t];
+      for (let k = L - len; k > hi; k--) win = win*w1[k-1]/w1[k+len-1];
+    }
+    let mx = 0;
+    let nextV = 0; // B[j][hi+1] is structurally 0
+    for (let i = hi; i >= 0; i--) {
+      let v = nextV*w0[i];
       const e = i + len;
       if (e <= L) {
-        let prod = 1;
-        for (let t=i;t<e;t++) prod*=w1[t];
-        if (j === k-1) v += B[bk+e]*prod;
-        else if (e < L) v += B[nxt+e+1]*w0[e]*prod;
+        if (j === k-1) v += B[bk+e]*win;
+        else if (e < L) v += B[nxt+e+1]*w0[e]*win;
       }
       B[base+i] = v;
+      nextV = v;
+      if (v>mx) mx=v;
+      if (i >= 1 && i <= L-len) win = win*w1[i-1]/w1[i+len-1];
     }
-    mx=0; for (let i=0;i<=L;i++) if (B[base+i]>mx) mx=B[base+i];
     if (mx===0) return null;
-    for (let i=0;i<=L;i++) B[base+i]/=mx;
+    for (let i=0;i<=hi;i++) B[base+i]/=mx;
     logSB[j]=logSB[j+1]+Math.log(mx);
   }
-  // ---- marginals: P(empty at c) = sum_j F[j][c]*w0[c]*B[j][c+1] / Z ----
-  // term_j (true) = F_stored[j][c]*exp(logSF[j]) * w0[c] * B_stored[j][c+1]*exp(logSB[j])
-  // Z_true = Zstored*exp(logSF[k])
-  // => P(empty) = sum_j F_stored[j][c]*w0[c]*B_stored[j][c+1]*exp(logSF[j]+logSB[j]-logSF[k]) / Zstored
+  // ---- marginals: P(empty at c) = w0[c] * sum_j F[j][c]*B[j][c+1]*fj ----
   const logZ = logSF[k];
-  for (let c = 0; c < L; c++) {
-    let mxT = -Infinity;
-    const lt = new Float64Array(k+1);
+  const logZs = Math.log(Zstored);
+  let m2 = -Infinity;
+  for (let j = 0; j <= k; j++) {
+    const e = logSF[j]+logSB[j]-logZ-logZs;
+    wj[j] = e;
+    if (e > m2) m2 = e;
+  }
+  if (m2 > 700) {
+    // Extreme scale range: zero-fill the uncomputed F/B regions so the
+    // per-cell log computation below reads true zeros there, then fall back.
     for (let j = 0; j <= k; j++) {
-      const f = F[j*W+c], b = B[j*W2+c+1];
-      if (f===0 || b===0) { lt[j]=-Infinity; continue; }
-      lt[j] = Math.log(f) + Math.log(w0[c]) + Math.log(b) + (logSF[j]+logSB[j]-logZ) - Math.log(Zstored);
-      if (lt[j]>mxT) mxT=lt[j];
+      if (loF[j] > 0) F.fill(0, j*W, j*W + loF[j]);
+      if (hiB[j] < L) B.fill(0, j*W2 + hiB[j] + 1, j*W2 + L + 1);
     }
-    if (mxT===-Infinity) { post[c]=1; continue; } // no valid placement has this cell empty -> forced filled
-    let s=0; for (let j=0;j<=k;j++) if (lt[j]>-Infinity) s+=Math.exp(lt[j]-mxT);
-    const pe=Math.exp(mxT)*s;
-    post[c]= pe>=1?0 : (pe<=0?1:1-pe);
+    for (let c = 0; c < L; c++) {
+      let mxT = -Infinity;
+      for (let j = 0; j <= k; j++) {
+        const f = F[j*W+c], b = B[j*W2+c+1];
+        if (f===0 || b===0) { lt[j]=-Infinity; continue; }
+        lt[j] = Math.log(f) + Math.log(w0[c]) + Math.log(b) + (logSF[j]+logSB[j]-logZ) - logZs;
+        if (lt[j]>mxT) mxT=lt[j];
+      }
+      if (mxT===-Infinity) { post[c]=1; continue; }
+      let s=0; for (let j=0;j<=k;j++) if (lt[j]>-Infinity) s+=Math.exp(lt[j]-mxT);
+      const pe=Math.exp(mxT)*s;
+      post[c]= pe>=1?0 : (pe<=0?1:1-pe);
+    }
+    return post;
+  }
+  const c0 = Math.exp(m2);
+  for (let j = 0; j <= k; j++) wj[j] = Math.exp(wj[j]-m2);
+  for (let c = 0; c < L; c++) acc[c] = 0;
+  for (let j = 0; j <= k; j++) {
+    const fj = wj[j], fb = j*W, bb = j*W2;
+    const cLo = loF[j] < 0 ? 0 : loF[j];
+    const cHi = hiB[j] - 1 > L - 1 ? L - 1 : hiB[j] - 1;
+    for (let c = cLo; c <= cHi; c++) acc[c] += F[fb+c]*B[bb+c+1]*fj;
+  }
+  for (let c = 0; c < L; c++) {
+    const pe = w0[c]*c0*acc[c];
+    post[c] = pe>=1?0 : (pe<=0?1:1-pe);
   }
   return post;
 }
@@ -285,8 +370,34 @@ function softLine2(prior, L, clue, S) {
 
 const sig = (z)=> z>=0 ? 1/(1+Math.exp(-z)) : Math.exp(z)/(1+Math.exp(z));
 
+// Allocation-free verification of a thresholded grid against the clues.
+// Same semantics as verify() in solver.mjs, no per-line allocation.
+function verifyGrid(p, grid) {
+  const W=p.width, H=p.height;
+  for (let y=0;y<H;y++){
+    const cl=p.rows[y]; let bi=0, run=0;
+    const base=y*W;
+    for (let x=0;x<W;x++){
+      if (grid[base+x]===FILLED) run++;
+      else if (run>0) { if (bi>=cl.length||cl[bi]!==run) return false; bi++; run=0; }
+    }
+    if (run>0) { if (bi>=cl.length||cl[bi]!==run) return false; bi++; }
+    if (bi!==cl.length) return false;
+  }
+  for (let x=0;x<W;x++){
+    const cl=p.cols[x]; let bi=0, run=0;
+    for (let y=0;y<H;y++){
+      if (grid[y*W+x]===FILLED) run++;
+      else if (run>0) { if (bi>=cl.length||cl[bi]!==run) return false; bi++; run=0; }
+    }
+    if (run>0) { if (bi>=cl.length||cl[bi]!==run) return false; bi++; }
+    if (bi!==cl.length) return false;
+  }
+  return true;
+}
+
 function solveSoftDNC(p, opts={}) {
-  const { iters=1000, beta=0.7, T0=0.5, T1=0.05, init=0.5, logEvery=0, seed=0 } = opts;
+  const { iters=1000, beta=0.7, T0=0.5, T1=0.05, init=0.5, logEvery=0, seed=0, onLowDis=null } = opts;
   const W=p.width, H=p.height, N=W*H;
   const maxL=Math.max(W,H); let maxK=0; for (const c of [...p.rows,...p.cols]) maxK=Math.max(maxK,c.length);
   const S=makeSoft2Scratch(maxL, maxK);
@@ -295,21 +406,21 @@ function solveSoftDNC(p, opts={}) {
   for (let i=0;i<N;i++){ let h=(i*2654435761 ^ (seed+1)*40503 ^ 0x9e3779b9)>>>0; h=(h^(h>>>13))>>>0; h=(h*0x5bd1e995)>>>0; h=(h^(h>>>15))>>>0; x[i]=init+(((h%1000)/1000)-0.5)*0.3; }
   const a=new Float64Array(N), b=new Float64Array(N);
   const line=new Int8Array(maxL).fill(UNKNOWN), prior=new Float64Array(maxL), v=new Float64Array(maxL);
+  const gScratch=new Int8Array(N);
   const checkSolved=(arr)=>{
-    const g=new Int8Array(N);
-    for(let i=0;i<N;i++) g[i]=arr[i]>=0.5?FILLED:EMPTY;
-    return verify(p,g)?g:null;
+    for(let i=0;i<N;i++) gScratch[i]=arr[i]>=0.5?FILLED:EMPTY;
+    return verifyGrid(p,gScratch)?gScratch:null;
   };
   let bestDis=N;
   let bestBelief=null;
-  let lowDisRun=0;
-  let lastImproveIter=0;
+  let lastProbeIter=-1000000;
+  let nProbes=0;
   for (let it=0; it<iters; it++) {
     const T = T0*Math.pow(T1/T0, it/Math.max(1,iters-1));
     // soft row projection of x
     for (let y=0;y<H;y++){
       for(let xx=0;xx<W;xx++) prior[xx]=sig((2*x[y*W+xx]-1)/T);
-      const post=softLine2(prior.subarray(0,W), W, p.rows[y], S);
+      const post=softLine2(prior, W, p.rows[y], S);
       if(!post) return { sol:null, iters:it+1, why:'row-contradiction', bestBelief };
       for(let xx=0;xx<W;xx++) a[y*W+xx]=post[xx];
     }
@@ -318,18 +429,33 @@ function solveSoftDNC(p, opts={}) {
     // soft column projection of r=2a-x
     for (let xx=0;xx<W;xx++){
       for(let y=0;y<H;y++) prior[y]=sig((2*(2*a[y*W+xx]-x[y*W+xx])-1)/T);
-      const post=softLine2(prior.subarray(0,H), H, p.cols[xx], S);
+      const post=softLine2(prior, H, p.cols[xx], S);
       if(!post) return { sol:null, iters:it+1, why:'col-contradiction', bestBelief };
       for(let y=0;y<H;y++) b[y*W+xx]=post[y];
     }
     let dis=0; for(let i=0;i<N;i++) if((a[i]>=0.5)!==(b[i]>=0.5)) dis++;
-    if (dis<bestDis) { bestDis=dis; bestBelief=new Float64Array(N); for(let i=0;i<N;i++) bestBelief[i]=(a[i]+b[i])/2; lastImproveIter=it; }
-
+    let improved=false;
+    if (dis<bestDis) { bestDis=dis; bestBelief=new Float64Array(N); for(let i=0;i<N;i++) bestBelief[i]=(a[i]+b[i])/2; improved=true; }
     if (dis===0){ const g2=checkSolved(b); if(g2) return { sol:g2, iters:it+1, bestBelief }; }
-    // early stop: disagreement plateaued low -> belief has converged (may be spurious)
-    if (dis<=3) { if (++lowDisRun>=15) break; } else lowDisRun=0;
-    // stagnation stop: no improvement in 150 iterations -> stuck, give up this restart
-    if (it-lastImproveIter>150) break;
+    // NOTE: no early stops (low-dis / stagnation) — exp2/exp3 2026-12-04: stopping
+    // early freezes restarts into spurious attractors; running the full 2000-iter
+    // anneal lets the cold dynamics resolve the last disagreements into the true
+    // solution. Both stops on (any combination) failed all 5 resistant puzzles.
+    // Interleaved polish probe (exp4/exp5 2026-12-04): once the belief is nearly
+    // consistent (bestDis<=5), try the hard-DnC polish from it — it often snaps
+    // to a solution hundreds of iterations before the anneal finishes (e.g.
+    // set3-i007 won at iter 332 of 2000, set5-i010 at iter 110). The probe is
+    // read-only on bestBelief so it never affects the soft-DnC trajectory; it
+    // only adds early exits. Probed on improvement (>=100 iters apart) or every
+    // 400 iters. Betas [0.7,0.5] only (0.9 never won a probe); the final polish
+    // below still tries all three. Capped at 2 probes per restart: every observed
+    // probe win came on probe #1 or #2, while failures would otherwise burn 5-8
+    // probes (~0.5s each) for nothing.
+    if (onLowDis && bestDis<=5 && bestBelief && nProbes<2 && ((improved && it-lastProbeIter>=100) || it-lastProbeIter>=400)) {
+      lastProbeIter=it; nProbes++;
+      const hit=onLowDis(bestBelief, bestDis, it);
+      if (hit) return { sol:hit.sol, iters:it+1, via:'polish-early', polishBeta:hit.beta, bestDis, bestBelief };
+    }
     for (let i=0;i<N;i++) x[i]+=beta*(b[i]-a[i]);
   }
   return { sol:null, iters, why:'no-converge', bestDis, bestBelief };
@@ -356,7 +482,7 @@ function projectLine(v, L, clue, out, scratch) {
   // g[j][i] stored as Float64Array (k+1)*(L+1); backpointer bp[j][i] = s (end of prev block).
   const g = scratch.g, bp = scratch.bp;
   const W = L+1;
-  for (let j=0;j<=k;j++) for (let i=0;i<=L;i++) g[j*W+i]=Infinity;
+  g.fill(Infinity); // native fill; entries are (re)written below before any read
   // j=1
   const c1 = clue[0];
   for (let i=c1;i<=L;i++) { g[1*W+i]=costEmpty(0,i-c1)+costFilled(i-c1,i); bp[1*W+i]=0; }
@@ -449,14 +575,32 @@ function solveDNC(p, opts={}) {
 function solveFull(p, opts={}) {
   const maxSide=Math.max(p.width, p.height);
   const defaultRestarts = maxSide>50 ? 2 : 3;
-  const { iters=1000, beta=0.7, T0=0.5, T1=0.05, thresholds=[0.9999,0.999,0.99,0.95,0.9], dfsNodes=200, restarts=defaultRestarts } = opts;
+  const { iters=2000, iters2=null, beta=0.7, T0=0.5, T1=0.05, thresholds=[0.9999,0.999,0.99,0.95,0.9], dfsNodes=100, restarts=defaultRestarts } = opts;
+  const itersLate = iters2===null ? iters : iters2;
   const N=p.width*p.height;
   const S={ work:0, nodes:0, maxL:Math.max(p.width,p.height), maxK:0 };
   for (const c of [...p.rows,...p.cols]) S.maxK=Math.max(S.maxK,c.length);
   let bestDis=Infinity;
   for (let seed=0; seed<restarts; seed++) {
-    const dnc=solveSoftDNC(p,{iters,beta,T0,T1,seed});
-    if (dnc.sol) return { sol:dnc.sol, via:'dnc-direct', seed, dncIters:dnc.iters };
+    // Seed gate (exp7 2026-12-04): a second/third restart only helps when the
+    // first restart got close. Every observed seed>=1 win had seed-0 bestDis<=1;
+    // hopeless first beliefs (bestDis 22/38/115) never recovered in a later
+    // restart. Skipping the remaining restarts then saves ~11-15s per puzzle.
+    // (bestDis stays Infinity after a contradiction return, which carries no
+    // bestDis — that must NOT gate: a contradicted restart says nothing about
+    // the next seed, so only a finite bestDis>10 blocks.)
+    if (seed>0 && Number.isFinite(bestDis) && bestDis>10) break;
+    const dnc=solveSoftDNC(p,{iters: seed===0?iters:itersLate,beta,T0,T1,seed,onLowDis:(belief)=>{
+      for (const b2 of [0.7, 0.5]) {
+        const pol=solveDNC(p,{iters:150,beta:b2,initX:belief});
+        if (pol.sol) return { sol:pol.sol, beta:b2 };
+      }
+      return null;
+    }});
+    if (dnc.sol) {
+      if (dnc.via==='polish-early') return { sol:dnc.sol, via:'dnc+polish-early', seed, dncIters:dnc.iters, polishBeta:dnc.polishBeta, bestDis:dnc.bestDis };
+      return { sol:dnc.sol, via:'dnc-direct', seed, dncIters:dnc.iters };
+    }
     if (dnc.bestDis<bestDis) bestDis=dnc.bestDis;
     const belief=dnc.bestBelief;
     if (!belief) continue;
@@ -465,7 +609,10 @@ function solveFull(p, opts={}) {
       const pol=solveDNC(p,{iters:150,beta:b2,initX:belief});
       if (pol.sol) return { sol:pol.sol, via:'dnc+polish', seed, polishBeta:b2, polishIters:pol.iters, bestDis:dnc.bestDis };
     }
-    // backup: threshold-fix + propagate + DFS
+    // backup: threshold-fix + propagate + DFS.
+    // DFS is gated on bestDis<=10: with a far-off belief (bestDis 22/38/98) the
+    // search tree is hopeless and burns ~4-6s per puzzle; every observed DFS
+    // rescue had bestDis<=2. Propagate itself stays ungated (cheap, can solve).
     for (const th of thresholds) {
       const g=new Int8Array(N);
       let nFixed=0;
@@ -473,6 +620,11 @@ function solveFull(p, opts={}) {
       const st=propagate(p, g, S);
       if (st==='contradiction') break;
       if (st==='solved') return { sol:g, via:'dnc+propagate', seed, th, nFixed, bestDis:dnc.bestDis };
+      // DFS skipped when bestDis==0 as well: a fully "consistent-looking" belief
+      // (dis 0) that polish couldn't crack has never been rescued by DFS in this
+      // suite (0 rescues in 3 cases; the only DFS rescue had bestDis 2), while
+      // each futile DFS run burns ~1-2s across the thresholds.
+      if (dnc.bestDis===0 || dnc.bestDis>10) continue;
       const r=solve(p,{nodes:dfsNodes, startGrid:g});
       if (r.sol) return { sol:r.sol, via:'dnc+dfs', seed, th, nFixed, bestDis:dnc.bestDis, dfsNodes:r.nodes };
     }
@@ -500,7 +652,7 @@ function gridText(p, grid) {
 for (const id of readdirSync(INPUT_DIR).sort()) {
   const text = readFileSync(join(INPUT_DIR, id, 'puzzle.txt'), 'utf8');
   const p = parsePuzzle(text);
-  const r = solveFull(p, { iters: 1000 });
+  const r = solveFull(p, { iters: 2000, iters2: 1500 });
   let grid = r.sol;
   if (!grid) {
     // best-effort fallback: all-empty grid (valid format, 0 points, keeps the gate).
